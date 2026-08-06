@@ -1,0 +1,6 @@
+{
+  "name": "JB3AI Lead Automation Engine",
+  "description": "Multi-channel lead intake, AI due diligence research, message reply monitor & Google Sheet sync engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
