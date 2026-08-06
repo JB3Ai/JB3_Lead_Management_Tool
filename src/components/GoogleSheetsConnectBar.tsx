@@ -23,7 +23,12 @@ import {
   CheckCircle2, 
   AlertCircle,
   RefreshCw,
-  FolderOpen
+  FolderOpen,
+  Activity,
+  Wifi,
+  WifiOff,
+  Zap,
+  Clock
 } from 'lucide-react';
 
 interface GoogleSheetsConnectBarProps {
@@ -63,6 +68,37 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
   const [isLoadingSheets, setIsLoadingSheets] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
+
+  // Heartbeat state for GAS backend connectivity
+  const [heartbeatStatus, setHeartbeatStatus] = useState<'connected' | 'checking' | 'disconnected'>('checking');
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [lastHeartbeat, setLastHeartbeat] = useState<Date | null>(null);
+  const [heartbeatCount, setHeartbeatCount] = useState<number>(0);
+
+  const performHeartbeatCheck = async () => {
+    const startMs = Date.now();
+    try {
+      setHeartbeatStatus('checking');
+      const res = await fetch('/api/health');
+      if (res.ok) {
+        const elapsed = Date.now() - startMs;
+        setLatencyMs(elapsed);
+        setHeartbeatStatus('connected');
+        setLastHeartbeat(new Date());
+        setHeartbeatCount(prev => prev + 1);
+      } else {
+        setHeartbeatStatus('disconnected');
+      }
+    } catch {
+      setHeartbeatStatus('disconnected');
+    }
+  };
+
+  useEffect(() => {
+    performHeartbeatCheck();
+    const intervalId = setInterval(performHeartbeatCheck, 12000);
+    return () => clearInterval(intervalId);
+  }, []);
 
   // Confirmation modal states for destructive/mutating operations
   const [confirmModal, setConfirmModal] = useState<{
@@ -328,6 +364,75 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
               </button>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Real-time GAS Connectivity Heartbeat Status Bar */}
+      <div className="bg-[#141416] border border-white/5 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex items-center justify-center w-2.5 h-2.5">
+            {heartbeatStatus === 'connected' ? (
+              <>
+                <span className="absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 animate-ping" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+              </>
+            ) : heartbeatStatus === 'checking' ? (
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400 animate-pulse" />
+            ) : (
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500" />
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-gray-200 text-xs flex items-center gap-1.5">
+              {heartbeatStatus === 'connected' ? (
+                <>
+                  <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>GAS Environment Bridge: Active</span>
+                </>
+              ) : heartbeatStatus === 'checking' ? (
+                <>
+                  <Activity className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+                  <span>Pinging GAS Environment...</span>
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-3.5 h-3.5 text-red-400" />
+                  <span>GAS Environment Bridge: Offline</span>
+                </>
+              )}
+            </span>
+
+            {latencyMs !== null && heartbeatStatus === 'connected' && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                {latencyMs}ms
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px] text-gray-400 font-mono">
+          {lastHeartbeat && (
+            <span className="flex items-center gap-1 text-gray-400">
+              <Clock className="w-3 h-3 text-gray-500" />
+              <span>Last heartbeat: {lastHeartbeat.toLocaleTimeString()}</span>
+            </span>
+          )}
+
+          <span className="text-gray-500 hidden sm:inline">
+            Heartbeats: #{heartbeatCount}
+          </span>
+
+          <button
+            type="button"
+            onClick={performHeartbeatCheck}
+            disabled={heartbeatStatus === 'checking'}
+            className="flex items-center gap-1 px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-gray-300 text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+            title="Trigger instant heartbeat ping"
+          >
+            <Zap className="w-3 h-3 text-amber-400" />
+            <span>Ping Heartbeat</span>
+          </button>
         </div>
       </div>
 
