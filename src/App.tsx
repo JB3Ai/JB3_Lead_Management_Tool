@@ -30,6 +30,12 @@ import {
 import { GoogleCalendarEvent } from './lib/googleCalendar';
 import { SyncDiscrepancy } from './lib/syncAudit';
 import { getAccessToken } from './lib/googleAuth';
+import {
+  DatabaseKey,
+  SheetDatabaseConfig,
+  loadStoredDatabaseState,
+  saveStoredDatabaseState
+} from './lib/sheetDatabases';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'pipeline' | 'calendar' | 'gmail' | 'messages' | 'agents' | 'simulator' | 'script' | 'setup'>('pipeline');
@@ -49,6 +55,12 @@ export default function App() {
   const [loadingAgentLeadId, setLoadingAgentLeadId] = useState<string | null>(null);
   const [gmailNotification, setGmailNotification] = useState<string | null>(null);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
+  const [sheetDbState, setSheetDbState] = useState<{
+    activeDatabaseId: DatabaseKey;
+    databases: Record<DatabaseKey, SheetDatabaseConfig>;
+  }>(() => loadStoredDatabaseState());
+
+  const activeDatabase = sheetDbState.databases[sheetDbState.activeDatabaseId];
 
   // Fetch initial data from server API
   useEffect(() => {
@@ -77,6 +89,17 @@ export default function App() {
           const data = await resAgents.json();
           if (data.agents) setAgents(data.agents);
         }
+
+        // Sync local stored database URLs with backend runtime without overwriting user URLs
+        const localSaved = loadStoredDatabaseState();
+        await fetch('/api/sheet/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            activeDatabaseId: localSaved.activeDatabaseId,
+            databases: localSaved.databases
+          })
+        });
       } catch (err) {
         console.warn("Using fallback initial state while backend connects:", err);
       }
@@ -84,6 +107,57 @@ export default function App() {
 
     fetchData();
   }, []);
+
+  const handleSwitchDatabase = async (dbId: DatabaseKey) => {
+    setSheetDbState(prev => {
+      saveStoredDatabaseState(dbId, prev.databases);
+      return { ...prev, activeDatabaseId: dbId };
+    });
+
+    const target = sheetDbState.databases[dbId];
+    handleLogSync(
+      'DATABASE_SWITCH',
+      `Switched active Google Sheet engine to ${target.domain} (${target.sheetId || 'awaiting Sheet URL'})`
+    );
+
+    try {
+      await fetch('/api/sheet/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activeDatabaseId: dbId })
+      });
+    } catch (err) {
+      console.warn('Failed to sync active database switch to backend:', err);
+    }
+  };
+
+  const handleUpdateDatabaseConfig = async (dbId: DatabaseKey, patch: Partial<SheetDatabaseConfig>) => {
+    setSheetDbState(prev => {
+      const nextDatabases: Record<DatabaseKey, SheetDatabaseConfig> = {
+        ...prev.databases,
+        [dbId]: {
+          ...prev.databases[dbId],
+          ...patch,
+          updatedAt: new Date().toISOString()
+        }
+      };
+      saveStoredDatabaseState(prev.activeDatabaseId, nextDatabases);
+      return { ...prev, databases: nextDatabases };
+    });
+
+    try {
+      await fetch('/api/sheet/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          databaseId: dbId,
+          ...patch
+        })
+      });
+    } catch (err) {
+      console.warn('Failed to persist database URL update to backend:', err);
+    }
+  };
 
   // Handler: Change lead status
   const handleStatusChange = async (leadId: string, newStatus: LeadStatus) => {
@@ -396,10 +470,10 @@ export default function App() {
   const handleLogSync = (action: string, details: string) => {
     const newLog: SheetSyncLog = {
       id: `SYNC-GS-${Date.now().toString().slice(-6)}`,
-      signal_id: 'ALL_RECORDS',
-      lead_name: 'Google Sheets API',
+      signal_id: activeDatabase.sheetId ? activeDatabase.sheetId.slice(0, 14) : 'ALL_RECORDS',
+      lead_name: `Google Sheets (${activeDatabase.domain})`,
       action: action as any,
-      sheet_tab: 'MASTER_PIPELINE',
+      sheet_tab: activeDatabase.tabName || 'MASTER_PIPELINE',
       status: 'SUCCESS',
       response_ms: Math.floor(120 + Math.random() * 180),
       timestamp: new Date().toISOString(),
@@ -422,6 +496,8 @@ export default function App() {
         leadsCount={leads.length}
         unreadMessagesCount={messages.filter(m => m.sender === 'Lead').length}
         onQuickSimulate={() => setActiveTab('simulator')}
+        activeDatabaseDomain={activeDatabase.domain}
+        activeSheetTabName={activeDatabase.tabName}
       />
 
       {/* Main Content Container */}
@@ -464,6 +540,10 @@ export default function App() {
               onLogSync={handleLogSync}
               autoSyncEnabled={autoSyncEnabled}
               onToggleAutoSync={setAutoSyncEnabled}
+              activeDatabaseId={sheetDbState.activeDatabaseId}
+              databases={sheetDbState.databases}
+              onSwitchDatabase={handleSwitchDatabase}
+              onUpdateDatabaseConfig={handleUpdateDatabaseConfig}
             />
             <PipelineTable
               leads={filteredLeadsByChannel}
@@ -549,6 +629,10 @@ export default function App() {
             syncLogs={syncLogs}
             onImportLeads={handleImportLeads}
             onLogSync={handleLogSync}
+            activeDatabaseId={sheetDbState.activeDatabaseId}
+            databases={sheetDbState.databases}
+            onSwitchDatabase={handleSwitchDatabase}
+            onUpdateDatabaseConfig={handleUpdateDatabaseConfig}
           />
         )}
 
@@ -567,6 +651,12 @@ export default function App() {
         )}
 
       </main>
+
+      <footer className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-10 pt-4 border-t border-slate-800/60 text-center">
+        <p className="text-[10px] leading-tight text-slate-600 tracking-wide font-mono">
+          © 2026 JB³. All rights reserved. JB³ | BUILD 5853daf
+        </p>
+      </footer>
 
       {/* Lead Detail Modal / Drawer */}
       <LeadDetailModal

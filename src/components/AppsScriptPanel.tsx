@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { SheetSyncLog, Lead } from '../types';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../data/mockData';
 import { GoogleSheetsConnectBar } from './GoogleSheetsConnectBar';
+import { DatabaseKey, SheetDatabaseConfig } from '../lib/sheetDatabases';
 import { 
   Code2, 
   Copy, 
@@ -24,13 +25,21 @@ interface AppsScriptPanelProps {
   syncLogs: SheetSyncLog[];
   onImportLeads?: (importedLeads: Partial<Lead>[]) => void;
   onLogSync?: (action: string, details: string) => void;
+  activeDatabaseId?: DatabaseKey;
+  databases?: Record<DatabaseKey, SheetDatabaseConfig>;
+  onSwitchDatabase?: (dbId: DatabaseKey) => void;
+  onUpdateDatabaseConfig?: (dbId: DatabaseKey, patch: Partial<SheetDatabaseConfig>) => void;
 }
 
 export const AppsScriptPanel: React.FC<AppsScriptPanelProps> = ({ 
   leads, 
   syncLogs, 
   onImportLeads, 
-  onLogSync 
+  onLogSync,
+  activeDatabaseId,
+  databases,
+  onSwitchDatabase,
+  onUpdateDatabaseConfig
 }) => {
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -140,6 +149,10 @@ export const AppsScriptPanel: React.FC<AppsScriptPanelProps> = ({
         onLogSync={onLogSync}
         autoSyncEnabled={autoSyncEnabled}
         onToggleAutoSync={handleToggleAutoSync}
+        activeDatabaseId={activeDatabaseId}
+        databases={databases}
+        onSwitchDatabase={onSwitchDatabase}
+        onUpdateDatabaseConfig={onUpdateDatabaseConfig}
       />
 
       {/* Background Auto-Sync Configuration Engine Card */}

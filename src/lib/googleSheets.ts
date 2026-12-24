@@ -65,7 +65,13 @@ export function rowToLead(row: string[], index: number): Partial<Lead> {
 /**
  * Creates a brand new Google Spreadsheet in the user's Google Drive.
  */
-export async function createGoogleSheet(accessToken: string, title = 'LeadFlow AI - MASTER_PIPELINE'): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
+export async function createGoogleSheet(
+  accessToken: string,
+  title = 'LeadFlow AI - MASTER_PIPELINE',
+  sheetTab = 'MASTER_PIPELINE'
+): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
+  const safeTab = sheetTab.trim() || 'MASTER_PIPELINE';
+  const encodedTab = encodeURIComponent(safeTab);
   const response = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
     method: 'POST',
     headers: {
@@ -79,7 +85,7 @@ export async function createGoogleSheet(accessToken: string, title = 'LeadFlow A
       sheets: [
         {
           properties: {
-            title: 'MASTER_PIPELINE',
+            title: safeTab,
             gridProperties: {
               frozenRowCount: 1
             }
@@ -100,7 +106,7 @@ export async function createGoogleSheet(accessToken: string, title = 'LeadFlow A
 
   // Write the header row
   await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/MASTER_PIPELINE!A1:M1?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodedTab}!A1:M1?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       headers: {
@@ -117,17 +123,19 @@ export async function createGoogleSheet(accessToken: string, title = 'LeadFlow A
 }
 
 /**
- * Writes/overwrites all leads to the specified Google Sheet (MASTER_PIPELINE tab).
+ * Writes/overwrites all leads to the specified Google Sheet tab.
  */
 export async function exportLeadsToGoogleSheet(
   accessToken: string,
   spreadsheetId: string,
-  leads: Lead[]
+  leads: Lead[],
+  sheetTab = 'MASTER_PIPELINE'
 ): Promise<{ updatedRows: number }> {
+  const safeTab = encodeURIComponent(sheetTab.trim() || 'MASTER_PIPELINE');
   const rows = [HEADER_ROW, ...leads.map(leadToRow)];
 
   const response = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/MASTER_PIPELINE!A1:M${rows.length}?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${safeTab}!A1:M${rows.length}?valueInputOption=USER_ENTERED`,
     {
       method: 'PUT',
       headers: {
@@ -155,12 +163,14 @@ export async function exportLeadsToGoogleSheet(
 export async function appendLeadToGoogleSheet(
   accessToken: string,
   spreadsheetId: string,
-  lead: Lead
+  lead: Lead,
+  sheetTab = 'MASTER_PIPELINE'
 ): Promise<void> {
+  const safeTab = encodeURIComponent(sheetTab.trim() || 'MASTER_PIPELINE');
   const row = leadToRow(lead);
 
   const response = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/MASTER_PIPELINE!A:M:append?valueInputOption=USER_ENTERED`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${safeTab}!A:M:append?valueInputOption=USER_ENTERED`,
     {
       method: 'POST',
       headers: {
@@ -180,14 +190,16 @@ export async function appendLeadToGoogleSheet(
 }
 
 /**
- * Imports leads from the MASTER_PIPELINE tab of the user's Google Sheet.
+ * Imports leads from the specified tab of the user's Google Sheet.
  */
 export async function importLeadsFromGoogleSheet(
   accessToken: string,
-  spreadsheetId: string
+  spreadsheetId: string,
+  sheetTab = 'MASTER_PIPELINE'
 ): Promise<Partial<Lead>[]> {
+  const safeTab = encodeURIComponent(sheetTab.trim() || 'MASTER_PIPELINE');
   const response = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/MASTER_PIPELINE!A2:M1000`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${safeTab}!A2:M1000`,
     {
       headers: {
         Authorization: `Bearer ${accessToken}`

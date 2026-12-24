@@ -1,26 +1,37 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { User } from 'firebase/auth';
-import { 
-  googleSignIn, 
-  googleLogout, 
-  initAuth 
+import {
+  googleSignIn,
+  googleLogout,
+  initAuth
 } from '../lib/googleAuth';
-import { 
-  createGoogleSheet, 
-  exportLeadsToGoogleSheet, 
-  importLeadsFromGoogleSheet, 
-  listUserGoogleSheets, 
-  GoogleSpreadsheetItem 
+import {
+  createGoogleSheet,
+  exportLeadsToGoogleSheet,
+  importLeadsFromGoogleSheet,
+  listUserGoogleSheets,
+  GoogleSpreadsheetItem
 } from '../lib/googleSheets';
+import {
+  DatabaseKey,
+  SheetDatabaseConfig,
+  JB3AI_DEFAULT_SHEET_ID,
+  JB3AI_DEFAULT_SHEET_URL,
+  extractSpreadsheetId,
+  buildSpreadsheetUrl,
+  isValidGasWebAppUrl,
+  loadStoredDatabaseState,
+  saveStoredDatabaseState
+} from '../lib/sheetDatabases';
 import { Lead } from '../types';
-import { 
-  FileSpreadsheet, 
-  LogOut, 
-  UploadCloud, 
-  DownloadCloud, 
-  Plus, 
-  ExternalLink, 
-  CheckCircle2, 
+import {
+  FileSpreadsheet,
+  LogOut,
+  UploadCloud,
+  DownloadCloud,
+  Plus,
+  ExternalLink,
+  CheckCircle2,
   AlertCircle,
   RefreshCw,
   FolderOpen,
@@ -28,7 +39,13 @@ import {
   Wifi,
   WifiOff,
   Zap,
-  Clock
+  Clock,
+  ArrowLeftRight,
+  Globe,
+  Link2,
+  Save,
+  RotateCcw,
+  Send
 } from 'lucide-react';
 
 interface GoogleSheetsConnectBarProps {
@@ -37,6 +54,10 @@ interface GoogleSheetsConnectBarProps {
   onLogSync?: (action: string, details: string) => void;
   autoSyncEnabled?: boolean;
   onToggleAutoSync?: (enabled: boolean) => void;
+  activeDatabaseId?: DatabaseKey;
+  databases?: Record<DatabaseKey, SheetDatabaseConfig>;
+  onSwitchDatabase?: (dbId: DatabaseKey) => void;
+  onUpdateDatabaseConfig?: (dbId: DatabaseKey, patch: Partial<SheetDatabaseConfig>) => void;
 }
 
 export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
@@ -44,38 +65,88 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
   onImportLeads,
   onLogSync,
   autoSyncEnabled = true,
-  onToggleAutoSync
+  onToggleAutoSync,
+  activeDatabaseId: controlledDbId,
+  databases: controlledDatabases,
+  onSwitchDatabase,
+  onUpdateDatabaseConfig
 }) => {
   const [user, setUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
 
-  const PROVIDED_SHEET_ID = '1lBE65JBjui8HLChoZpX9vxmN2jkCrlxX7SN9RMpZxsI';
-  const PROVIDED_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1lBE65JBjui8HLChoZpX9vxmN2jkCrlxX7SN9RMpZxsI/edit?usp=sharing';
+  // Fallback internal state when rendered without lifted props
+  const [localState, setLocalState] = useState(() => loadStoredDatabaseState());
 
-  // Sheet state
-  const [activeSheetId, setActiveSheetId] = useState<string | null>(
-    () => localStorage.getItem('google_sheet_id') || PROVIDED_SHEET_ID
-  );
-  const [activeSheetUrl, setActiveSheetUrl] = useState<string | null>(
-    () => localStorage.getItem('google_sheet_url') || PROVIDED_SHEET_URL
-  );
-  const [activeSheetName, setActiveSheetName] = useState<string | null>(
-    () => localStorage.getItem('google_sheet_name') || 'MASTER_PIPELINE (Provided)'
-  );
+  const activeDatabaseId: DatabaseKey = controlledDbId ?? localState.activeDatabaseId;
+  const databases: Record<DatabaseKey, SheetDatabaseConfig> = controlledDatabases ?? localState.databases;
+  const activeDb = databases[activeDatabaseId];
+
+  const activeSheetId = activeDb.sheetId || null;
+  const activeSheetUrl = activeDb.sheetUrl || null;
+  const activeSheetName = activeDb.sheetName || `${activeDb.domain} — ${activeDb.tabName}`;
+  const activeTabName = activeDb.tabName || 'MASTER_PIPELINE';
+
+  // Draft inputs for dynamic URL switching without page refresh
+  const [sheetUrlInput, setSheetUrlInput] = useState<string>(activeDb.sheetUrl || activeDb.sheetId || '');
+  const [gasUrlInput, setGasUrlInput] = useState<string>(activeDb.gasUrl || '');
+  const [tabNameInput, setTabNameInput] = useState<string>(activeDb.tabName || 'MASTER_PIPELINE');
+  const [isUrlEditorOpen, setIsUrlEditorOpen] = useState<boolean>(!activeDb.sheetId);
 
   const [driveSheets, setDriveSheets] = useState<GoogleSpreadsheetItem[]>([]);
   const [isLoadingSheets, setIsLoadingSheets] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isPingingGas, setIsPingingGas] = useState(false);
+  const [gasHealth, setGasHealth] = useState<{ status: 'idle' | 'ok' | 'error'; detail?: string; latencyMs?: number }>({
+    status: 'idle'
+  });
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  // Heartbeat state for GAS backend connectivity
+  // Heartbeat state for GAS / Bridge backend connectivity
   const [heartbeatStatus, setHeartbeatStatus] = useState<'connected' | 'checking' | 'disconnected'>('checking');
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [lastHeartbeat, setLastHeartbeat] = useState<Date | null>(null);
   const [heartbeatCount, setHeartbeatCount] = useState<number>(0);
 
-  const performHeartbeatCheck = async () => {
+  // Confirmation modal states for destructive/mutating operations
+  const [confirmModal, setConfirmModal] = useState<{
+    isOpen: boolean;
+    title: string;
+    description: string;
+    confirmText: string;
+    action: () => void;
+  }>({
+    isOpen: false,
+    title: '',
+    description: '',
+    confirmText: 'Confirm',
+    action: () => {}
+  });
+
+  // Sync draft inputs whenever active database or its config updates
+  useEffect(() => {
+    setSheetUrlInput(activeDb.sheetUrl || activeDb.sheetId || '');
+    setGasUrlInput(activeDb.gasUrl || '');
+    setTabNameInput(activeDb.tabName || 'MASTER_PIPELINE');
+    setGasHealth({ status: 'idle' });
+    if (!activeDb.sheetId && !activeDb.gasUrl) {
+      setIsUrlEditorOpen(true);
+    }
+  }, [activeDatabaseId, activeDb.sheetUrl, activeDb.sheetId, activeDb.gasUrl, activeDb.tabName]);
+
+  const syncConfigToServer = async (payload: Record<string, any>) => {
+    try {
+      await fetch('/api/sheet/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch (err) {
+      console.warn('Could not persist sheet config to server:', err);
+    }
+  };
+
+  const performHeartbeatCheck = useCallback(async () => {
     const startMs = Date.now();
     try {
       setHeartbeatStatus('checking');
@@ -92,28 +163,13 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
     } catch {
       setHeartbeatStatus('disconnected');
     }
-  };
+  }, []);
 
   useEffect(() => {
     performHeartbeatCheck();
     const intervalId = setInterval(performHeartbeatCheck, 12000);
     return () => clearInterval(intervalId);
-  }, []);
-
-  // Confirmation modal states for destructive/mutating operations
-  const [confirmModal, setConfirmModal] = useState<{
-    isOpen: boolean;
-    title: string;
-    description: string;
-    confirmText: string;
-    action: () => void;
-  }>({
-    isOpen: false,
-    title: '',
-    description: '',
-    confirmText: 'Confirm',
-    action: () => {}
-  });
+  }, [performHeartbeatCheck, activeDatabaseId, activeDb.sheetId, activeDb.gasUrl]);
 
   // Listen for auth state on load
   useEffect(() => {
@@ -150,6 +206,254 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
     }
   };
 
+  const applyDatabaseUpdate = (dbId: DatabaseKey, patch: Partial<SheetDatabaseConfig>) => {
+    if (onUpdateDatabaseConfig) {
+      onUpdateDatabaseConfig(dbId, patch);
+    } else {
+      setLocalState(prev => {
+        const nextDatabases: Record<DatabaseKey, SheetDatabaseConfig> = {
+          ...prev.databases,
+          [dbId]: {
+            ...prev.databases[dbId],
+            ...patch,
+            updatedAt: new Date().toISOString()
+          }
+        };
+        saveStoredDatabaseState(prev.activeDatabaseId, nextDatabases);
+        return { ...prev, databases: nextDatabases };
+      });
+      syncConfigToServer({
+        databaseId: dbId,
+        ...patch
+      });
+    }
+  };
+
+  const handleSelectDatabase = (dbId: DatabaseKey) => {
+    if (dbId === activeDatabaseId) return;
+
+    if (onSwitchDatabase) {
+      onSwitchDatabase(dbId);
+    } else {
+      setLocalState(prev => {
+        saveStoredDatabaseState(dbId, prev.databases);
+        return { ...prev, activeDatabaseId: dbId };
+      });
+      syncConfigToServer({ activeDatabaseId: dbId });
+      if (onLogSync) {
+        onLogSync(
+          'DATABASE_SWITCH',
+          `Switched active Google Sheet engine to ${databases[dbId].domain} (${databases[dbId].sheetId || 'awaiting URL'})`
+        );
+      }
+    }
+
+    const target = databases[dbId];
+    setStatusMessage({
+      text: target.sheetId || target.gasUrl
+        ? `Switched live Google Sheet engine to ${target.domain} (${target.sheetId || 'GAS Web App'}) — no refresh required.`
+        : `Switched to ${target.domain} database. Paste your Google Sheet URL or GAS Web App URL below to bind it live.`,
+      type: target.sheetId || target.gasUrl ? 'success' : 'info'
+    });
+  };
+
+  const handleSwapDatabase = () => {
+    handleSelectDatabase(activeDatabaseId === 'jb3ai' ? 'jonoblackburn' : 'jb3ai');
+  };
+
+  const handleApplyDynamicUrls = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const trimmedSheet = sheetUrlInput.trim();
+    const trimmedGas = gasUrlInput.trim();
+    const trimmedTab = tabNameInput.trim() || 'MASTER_PIPELINE';
+
+    let resolvedId = '';
+    let resolvedUrl = '';
+
+    if (trimmedSheet) {
+      const parsedId = extractSpreadsheetId(trimmedSheet);
+      if (!parsedId) {
+        setStatusMessage({
+          text: 'Invalid Google Sheet URL or Spreadsheet ID. Paste a full docs.google.com/spreadsheets/d/... URL or Spreadsheet ID.',
+          type: 'error'
+        });
+        return;
+      }
+      resolvedId = parsedId;
+      resolvedUrl = trimmedSheet.startsWith('http') ? trimmedSheet : buildSpreadsheetUrl(parsedId);
+    }
+
+    if (!isValidGasWebAppUrl(trimmedGas)) {
+      setStatusMessage({
+        text: 'Invalid Apps Script Web App URL. Must be a valid https:// URL (e.g. https://script.google.com/macros/s/.../exec).',
+        type: 'error'
+      });
+      return;
+    }
+
+    if (!resolvedId && !trimmedGas) {
+      setStatusMessage({
+        text: `Provide at least a Google Sheet URL/ID or Apps Script Web App URL for ${activeDb.domain}.`,
+        type: 'error'
+      });
+      return;
+    }
+
+    applyDatabaseUpdate(activeDatabaseId, {
+      sheetId: resolvedId,
+      sheetUrl: resolvedUrl,
+      sheetName: `${activeDb.domain} — ${trimmedTab}`,
+      tabName: trimmedTab,
+      gasUrl: trimmedGas
+    });
+
+    if (onLogSync) {
+      onLogSync(
+        'SHEET_URL_UPDATED',
+        `[${activeDb.domain}] Dynamically switched endpoint -> Sheet: ${resolvedId || 'None'} | Tab: ${trimmedTab}${trimmedGas ? ' | GAS URL bound' : ''}`
+      );
+    }
+
+    setStatusMessage({
+      text: `Live endpoint updated for ${activeDb.domain}! Active Sheet ID: ${resolvedId || 'GAS Webhook Only'}.`,
+      type: 'success'
+    });
+    performHeartbeatCheck();
+  };
+
+  const handleResetDefaultUrl = () => {
+    if (activeDatabaseId === 'jb3ai') {
+      setSheetUrlInput(JB3AI_DEFAULT_SHEET_URL);
+      setTabNameInput('MASTER_PIPELINE');
+      applyDatabaseUpdate('jb3ai', {
+        sheetId: JB3AI_DEFAULT_SHEET_ID,
+        sheetUrl: JB3AI_DEFAULT_SHEET_URL,
+        sheetName: 'jb3ai.com — MASTER_PIPELINE',
+        tabName: 'MASTER_PIPELINE'
+      });
+      setStatusMessage({
+        text: 'Restored default jb3ai.com MASTER_PIPELINE Google Sheet URL.',
+        type: 'info'
+      });
+    } else {
+      setSheetUrlInput('');
+      setGasUrlInput('');
+      setTabNameInput('MASTER_PIPELINE');
+      applyDatabaseUpdate('jonoblackburn', {
+        sheetId: '',
+        sheetUrl: '',
+        sheetName: 'jonoblackburn.com — MASTER_PIPELINE',
+        tabName: 'MASTER_PIPELINE',
+        gasUrl: ''
+      });
+      setStatusMessage({
+        text: 'Cleared jonoblackburn.com custom URLs.',
+        type: 'info'
+      });
+    }
+  };
+
+  const handlePingGasEndpoint = async () => {
+    const targetGas = gasUrlInput.trim() || activeDb.gasUrl;
+    if (!targetGas) {
+      setStatusMessage({
+        text: `Enter a Google Apps Script Web App URL for ${activeDb.domain} first.`,
+        type: 'error'
+      });
+      return;
+    }
+
+    setIsPingingGas(true);
+    setGasHealth({ status: 'idle' });
+    try {
+      const res = await fetch('/api/sheet/gas-ping', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ databaseId: activeDatabaseId, gasUrl: targetGas })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setGasHealth({ status: 'ok', latencyMs: data.latencyMs, detail: data.preview || 'Active' });
+        setStatusMessage({
+          text: `${activeDb.domain} GAS endpoint responded in ${data.latencyMs}ms.`,
+          type: 'success'
+        });
+      } else {
+        setGasHealth({ status: 'error', detail: data.error || `HTTP ${data.status}` });
+        setStatusMessage({
+          text: `GAS Ping failed for ${activeDb.domain}: ${data.error || `HTTP ${data.status}`}`,
+          type: 'error'
+        });
+      }
+    } catch (err: any) {
+      setGasHealth({ status: 'error', detail: err.message });
+      setStatusMessage({
+        text: `GAS Ping error: ${err.message}`,
+        type: 'error'
+      });
+    } finally {
+      setIsPingingGas(false);
+    }
+  };
+
+  const handlePushViaGas = async () => {
+    const targetGas = gasUrlInput.trim() || activeDb.gasUrl;
+    if (!targetGas) {
+      setStatusMessage({
+        text: `Configure a GAS Web App URL for ${activeDb.domain} to push directly via Apps Script.`,
+        type: 'error'
+      });
+      return;
+    }
+
+    setConfirmModal({
+      isOpen: true,
+      title: `Push Pipeline via ${activeDb.domain} GAS Endpoint?`,
+      description: `This will dispatch ${leads.length} lead records to the ${activeDb.domain} Google Apps Script deployment URL.`,
+      confirmText: 'Dispatch to GAS',
+      action: async () => {
+        setConfirmModal(prev => ({ ...prev, isOpen: false }));
+        setIsSyncing(true);
+        try {
+          const res = await fetch('/api/sheet/gas-push', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              databaseId: activeDatabaseId,
+              gasUrl: targetGas,
+              payload: {
+                action: 'BATCH_SYNC',
+                domain: activeDb.domain,
+                sheet_id: activeDb.sheetId,
+                tab_name: activeTabName,
+                leads
+              }
+            })
+          });
+          const data = await res.json();
+          if (res.ok && data.success) {
+            setStatusMessage({
+              text: `Dispatched ${leads.length} records to ${activeDb.domain} GAS Web App (${data.latencyMs}ms).`,
+              type: 'success'
+            });
+            if (onLogSync) {
+              onLogSync('EXPORT_SYNC', `GAS Webhook push to ${activeDb.domain} (${data.latencyMs}ms)`);
+            }
+          } else {
+            setStatusMessage({
+              text: data.error || `GAS endpoint returned HTTP ${data.status}`,
+              type: 'error'
+            });
+          }
+        } catch (err: any) {
+          setStatusMessage({ text: err.message || 'GAS push failed', type: 'error' });
+        } finally {
+          setIsSyncing(false);
+        }
+      }
+    });
+  };
+
   const handleSignIn = async () => {
     setIsAuthenticating(true);
     setStatusMessage(null);
@@ -174,30 +478,32 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
     setStatusMessage({ text: 'Signed out from Google', type: 'info' });
   };
 
-  // Create new sheet
+  // Create new sheet bound to the currently active database
   const handleCreateSheet = async () => {
     if (!accessToken) return;
     setIsSyncing(true);
     setStatusMessage(null);
     try {
-      const result = await createGoogleSheet(accessToken, 'LeadFlow AI - MASTER_PIPELINE');
-      setActiveSheetId(result.spreadsheetId);
-      setActiveSheetUrl(result.spreadsheetUrl);
-      setActiveSheetName('LeadFlow AI - MASTER_PIPELINE');
+      const sheetTitle = `LeadFlow AI (${activeDb.domain}) - ${activeTabName}`;
+      const result = await createGoogleSheet(accessToken, sheetTitle, activeTabName);
 
-      localStorage.setItem('google_sheet_id', result.spreadsheetId);
-      localStorage.setItem('google_sheet_url', result.spreadsheetUrl);
-      localStorage.setItem('google_sheet_name', 'LeadFlow AI - MASTER_PIPELINE');
+      applyDatabaseUpdate(activeDatabaseId, {
+        sheetId: result.spreadsheetId,
+        sheetUrl: result.spreadsheetUrl,
+        sheetName: sheetTitle,
+        tabName: activeTabName
+      });
+      setSheetUrlInput(result.spreadsheetUrl);
 
       // Export current leads into the new sheet automatically
-      await exportLeadsToGoogleSheet(accessToken, result.spreadsheetId, leads);
+      await exportLeadsToGoogleSheet(accessToken, result.spreadsheetId, leads, activeTabName);
 
       setStatusMessage({
-        text: `Created and linked Google Sheet successfully!`,
+        text: `Created and linked new Google Sheet for ${activeDb.domain}!`,
         type: 'success'
       });
       if (onLogSync) {
-        onLogSync('CREATE_SHEET', `Created spreadsheet ${result.spreadsheetId}`);
+        onLogSync('CREATE_SHEET', `[${activeDb.domain}] Created spreadsheet ${result.spreadsheetId}`);
       }
       loadDriveSheets();
     } catch (err: any) {
@@ -207,18 +513,23 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
     }
   };
 
-  // Select existing sheet
+  // Select existing Drive sheet for the currently active database
   const handleSelectSheet = (sheet: GoogleSpreadsheetItem) => {
-    setActiveSheetId(sheet.id);
-    const url = sheet.webViewLink || `https://docs.google.com/spreadsheets/d/${sheet.id}/edit`;
-    setActiveSheetUrl(url);
-    setActiveSheetName(sheet.name);
+    const url = sheet.webViewLink || buildSpreadsheetUrl(sheet.id);
+    applyDatabaseUpdate(activeDatabaseId, {
+      sheetId: sheet.id,
+      sheetUrl: url,
+      sheetName: sheet.name
+    });
+    setSheetUrlInput(url);
 
-    localStorage.setItem('google_sheet_id', sheet.id);
-    localStorage.setItem('google_sheet_url', url);
-    localStorage.setItem('google_sheet_name', sheet.name);
-
-    setStatusMessage({ text: `Linked to spreadsheet: ${sheet.name}`, type: 'success' });
+    if (onLogSync) {
+      onLogSync('SHEET_URL_UPDATED', `[${activeDb.domain}] Linked Drive sheet "${sheet.name}" (${sheet.id})`);
+    }
+    setStatusMessage({
+      text: `Linked ${activeDb.domain} to spreadsheet: ${sheet.name}`,
+      type: 'success'
+    });
   };
 
   // Export leads (with confirmation modal requirement)
@@ -227,21 +538,21 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
 
     setConfirmModal({
       isOpen: true,
-      title: 'Overwrite Google Sheet Pipeline?',
-      description: `This will push ${leads.length} lead records to Google Sheet tab "MASTER_PIPELINE". Any existing sheet rows will be updated.`,
-      confirmText: 'Sync & Push All Leads',
+      title: `Push Pipeline to ${activeDb.domain} Sheet?`,
+      description: `This will push ${leads.length} lead records to the "${activeDb.domain}" Google Sheet (${activeSheetName}), tab "${activeTabName}". Any existing rows in that range will be updated.`,
+      confirmText: `Push to ${activeDb.domain}`,
       action: async () => {
         setConfirmModal(prev => ({ ...prev, isOpen: false }));
         setIsSyncing(true);
         setStatusMessage(null);
         try {
-          const res = await exportLeadsToGoogleSheet(accessToken, activeSheetId, leads);
+          const res = await exportLeadsToGoogleSheet(accessToken, activeSheetId, leads, activeTabName);
           setStatusMessage({
-            text: `Synced ${res.updatedRows} records to Google Sheet!`,
+            text: `Synced ${res.updatedRows} records to ${activeDb.domain} (${activeTabName})!`,
             type: 'success'
           });
           if (onLogSync) {
-            onLogSync('EXPORT_SYNC', `Pushed ${leads.length} leads to sheet ${activeSheetId}`);
+            onLogSync('EXPORT_SYNC', `[${activeDb.domain}] Pushed ${leads.length} leads to sheet ${activeSheetId} (${activeTabName})`);
           }
         } catch (err: any) {
           setStatusMessage({ text: err.message || 'Failed to sync to Google Sheet', type: 'error' });
@@ -258,24 +569,24 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
 
     setConfirmModal({
       isOpen: true,
-      title: 'Import Leads from Google Sheet?',
-      description: `This will read all rows from tab "MASTER_PIPELINE" of your Google Sheet and import new records into the LeadFlow AI matrix.`,
-      confirmText: 'Import Records Now',
+      title: `Import Leads from ${activeDb.domain} Sheet?`,
+      description: `This will read all rows from tab "${activeTabName}" of the ${activeDb.domain} Google Sheet (${activeSheetName}) and import new records into LeadFlow AI.`,
+      confirmText: `Import from ${activeDb.domain}`,
       action: async () => {
         setConfirmModal(prev => ({ ...prev, isOpen: false }));
         setIsSyncing(true);
         setStatusMessage(null);
         try {
-          const imported = await importLeadsFromGoogleSheet(accessToken, activeSheetId);
+          const imported = await importLeadsFromGoogleSheet(accessToken, activeSheetId, activeTabName);
           if (onImportLeads && imported.length > 0) {
             onImportLeads(imported);
           }
           setStatusMessage({
-            text: `Successfully imported ${imported.length} leads from Google Sheet!`,
+            text: `Successfully imported ${imported.length} leads from ${activeDb.domain} (${activeTabName})!`,
             type: 'success'
           });
           if (onLogSync) {
-            onLogSync('IMPORT_SYNC', `Imported ${imported.length} rows from sheet ${activeSheetId}`);
+            onLogSync('IMPORT_SYNC', `[${activeDb.domain}] Imported ${imported.length} rows from sheet ${activeSheetId}`);
           }
         } catch (err: any) {
           setStatusMessage({ text: err.message || 'Failed to import from Google Sheet', type: 'error' });
@@ -286,16 +597,19 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
     });
   };
 
+  const jb3Configured = Boolean(databases.jb3ai.sheetId || databases.jb3ai.gasUrl);
+  const jonoConfigured = Boolean(databases.jonoblackburn.sheetId || databases.jonoblackburn.gasUrl);
+
   return (
     <div className="bg-[#0F0F11] border border-emerald-500/20 rounded-2xl p-4 sm:p-5 shadow-2xl space-y-4">
       {/* Header Row */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/5 pb-3.5">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-white/5 pb-3.5">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
             <FileSpreadsheet className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="font-semibold text-sm text-white flex items-center gap-2">
                 Live Google Sheets Integration
               </h3>
@@ -317,13 +631,13 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
               </button>
             </div>
             <p className="text-xs text-gray-400 mt-0.5">
-              Sync real-time lead pipeline records directly with your Google Workspace Spreadsheets
+              Switch dynamically between <strong className="text-gray-200 font-medium">jb3ai.com</strong> and <strong className="text-gray-200 font-medium">jonoblackburn.com</strong> Google Sheet databases without refreshing
             </p>
           </div>
         </div>
 
         {/* Auth status or sign-in button */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
           {!user ? (
             <button
               onClick={handleSignIn}
@@ -367,9 +681,171 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
         </div>
       </div>
 
+      {/* Dynamic Database Switcher & URL Routing Bar */}
+      <div className="bg-[#0A0A0B] border border-white/10 rounded-xl p-3.5 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          {/* Segmented Database Toggle */}
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[10px] uppercase tracking-widest text-gray-500 font-semibold flex items-center gap-1.5 mr-1">
+              <Globe className="w-3.5 h-3.5 text-blue-400" />
+              Active Database:
+            </span>
+
+            <div className="inline-flex items-center bg-[#141416] border border-white/10 rounded-xl p-1 gap-1">
+              <button
+                type="button"
+                onClick={() => handleSelectDatabase('jb3ai')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
+                  activeDatabaseId === 'jb3ai'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${jb3Configured ? 'bg-emerald-300' : 'bg-amber-400'}`} />
+                <span>jb3ai.com</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelectDatabase('jonoblackburn')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
+                  activeDatabaseId === 'jonoblackburn'
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-gray-400 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${jonoConfigured ? 'bg-emerald-300' : 'bg-amber-400'}`} />
+                <span>jonoblackburn.com</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSwapDatabase}
+              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-gray-300 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              title="Alternate active database immediately"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-blue-400" />
+              <span className="hidden sm:inline">Swap DB</span>
+            </button>
+          </div>
+
+          {/* Toggle URL Editor + Active Endpoint Summary */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {activeSheetUrl && (
+              <a
+                href={activeSheetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg transition-colors"
+              >
+                <span>Open {activeDb.domain} Sheet</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsUrlEditorOpen(prev => !prev)}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                isUrlEditorOpen
+                  ? 'bg-blue-500/15 border-blue-500/40 text-blue-300'
+                  : 'bg-white/5 hover:bg-white/10 border-white/10 text-gray-300'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>{isUrlEditorOpen ? 'Hide URL Config' : 'Configure Sheet / GAS URL'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Dynamic URL Configuration Form */}
+        {isUrlEditorOpen && (
+          <form onSubmit={handleApplyDynamicUrls} className="pt-3 border-t border-white/5 grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-end">
+            <div className="lg:col-span-5 space-y-1">
+              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 flex items-center justify-between">
+                <span>{activeDb.domain} Google Sheet URL or ID</span>
+                {activeSheetId && (
+                  <span className="font-mono text-emerald-400 truncate max-w-[140px]">
+                    ID: {activeSheetId.slice(0, 12)}...
+                  </span>
+                )}
+              </label>
+              <input
+                type="text"
+                value={sheetUrlInput}
+                onChange={(e) => setSheetUrlInput(e.target.value)}
+                placeholder={`https://docs.google.com/spreadsheets/d/... (${activeDb.domain})`}
+                className="w-full bg-[#141416] border border-white/10 focus:border-emerald-500/50 rounded-lg px-3 py-1.5 text-xs font-mono text-white placeholder:text-gray-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="lg:col-span-4 space-y-1">
+              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 flex items-center justify-between">
+                <span>Apps Script Web App URL (Optional)</span>
+                {gasHealth.status === 'ok' && (
+                  <span className="text-emerald-400 font-mono">{gasHealth.latencyMs}ms OK</span>
+                )}
+              </label>
+              <input
+                type="text"
+                value={gasUrlInput}
+                onChange={(e) => setGasUrlInput(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="w-full bg-[#141416] border border-white/10 focus:border-blue-500/50 rounded-lg px-3 py-1.5 text-xs font-mono text-white placeholder:text-gray-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="lg:col-span-1 space-y-1">
+              <label className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 block">
+                Tab
+              </label>
+              <input
+                type="text"
+                value={tabNameInput}
+                onChange={(e) => setTabNameInput(e.target.value)}
+                placeholder="MASTER_PIPELINE"
+                className="w-full bg-[#141416] border border-white/10 focus:border-blue-500/50 rounded-lg px-2 py-1.5 text-xs font-mono text-white focus:outline-none"
+              />
+            </div>
+
+            <div className="lg:col-span-2 flex items-center gap-1.5">
+              <button
+                type="submit"
+                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors cursor-pointer"
+                title={`Apply URL configuration to ${activeDb.domain} live`}
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Apply</span>
+              </button>
+
+              {(gasUrlInput.trim() || activeDb.gasUrl) && (
+                <button
+                  type="button"
+                  onClick={handlePingGasEndpoint}
+                  disabled={isPingingGas}
+                  className="px-2.5 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 text-blue-300 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+                  title="Ping GAS Web App URL"
+                >
+                  <Zap className={`w-3.5 h-3.5 ${isPingingGas ? 'animate-spin' : ''}`} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleResetDefaultUrl}
+                className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-gray-400 hover:text-white text-xs transition-colors cursor-pointer"
+                title={activeDatabaseId === 'jb3ai' ? 'Reset jb3ai.com default URL' : 'Clear jonoblackburn.com URLs'}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
       {/* Real-time GAS Connectivity Heartbeat Status Bar */}
       <div className="bg-[#141416] border border-white/5 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <div className="relative flex items-center justify-center w-2.5 h-2.5">
             {heartbeatStatus === 'connected' ? (
               <>
@@ -383,7 +859,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="font-semibold text-gray-200 text-xs flex items-center gap-1.5">
               {heartbeatStatus === 'connected' ? (
                 <>
@@ -401,6 +877,14 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                   <span>GAS Environment Bridge: Offline</span>
                 </>
               )}
+            </span>
+
+            <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+              activeDatabaseId === 'jb3ai'
+                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                : 'bg-blue-500/10 text-blue-300 border-blue-500/20'
+            }`}>
+              DB: {activeDb.domain}
             </span>
 
             {latencyMs !== null && heartbeatStatus === 'connected' && (
@@ -459,16 +943,21 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
           {/* Active linked sheet card */}
           <div className="md:col-span-6 bg-[#0A0A0B] border border-white/5 p-4 rounded-xl space-y-3">
-            <span className="text-[10px] uppercase tracking-widest text-gray-500 font-semibold block">
-              Active Linked Spreadsheet
-            </span>
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] uppercase tracking-widest text-gray-500 font-semibold block">
+                Active Linked Spreadsheet ({activeDb.domain})
+              </span>
+              <span className="text-[10px] font-mono text-gray-400">
+                Tab: <strong className="text-emerald-400">{activeTabName}</strong>
+              </span>
+            </div>
 
             {activeSheetId ? (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="text-xs font-semibold text-white truncate max-w-[200px]">
+                    <span className="text-xs font-semibold text-white truncate">
                       {activeSheetName}
                     </span>
                   </div>
@@ -477,7 +966,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                       href={activeSheetUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-xs text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg transition-colors"
+                      className="text-xs text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-lg transition-colors shrink-0"
                     >
                       <span>Open in Sheets</span>
                       <ExternalLink className="w-3 h-3" />
@@ -489,8 +978,8 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="text-xs text-gray-400 italic">
-                No active spreadsheet linked yet. Click 'Create New Sheet' below or select an existing one.
+              <div className="text-xs text-amber-300/90 bg-amber-500/5 border border-amber-500/20 rounded-lg p-2.5">
+                No Google Sheet linked for <strong>{activeDb.domain}</strong> yet. Paste its Sheet URL above, select a Drive sheet on the right, or click &lsquo;Create New Sheet in Drive&rsquo;.
               </div>
             )}
 
@@ -502,7 +991,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-medium transition-all cursor-pointer shadow-sm"
               >
                 {isSyncing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                <span>Sync & Push to Sheet ({leads.length})</span>
+                <span>Sync & Push ({leads.length})</span>
               </button>
 
               <button
@@ -513,13 +1002,25 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                 <DownloadCloud className="w-3.5 h-3.5 text-blue-400" />
                 <span>Import from Sheet</span>
               </button>
+
+              {activeDb.gasUrl && (
+                <button
+                  type="button"
+                  onClick={handlePushViaGas}
+                  disabled={isSyncing}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 border border-blue-500/30 disabled:opacity-40 text-blue-300 text-xs font-medium transition-all cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Push via GAS</span>
+                </button>
+              )}
             </div>
           </div>
 
           {/* Sheet Selector & Creator */}
           <div className="md:col-span-6 bg-[#0A0A0B] border border-white/5 p-4 rounded-xl space-y-3">
             <span className="text-[10px] uppercase tracking-widest text-gray-500 font-semibold block">
-              Create or Connect Google Drive Spreadsheet
+              Bind Drive Spreadsheet to {activeDb.domain}
             </span>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -529,7 +1030,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                 className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium transition-all cursor-pointer shadow-sm"
               >
                 {isSyncing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-                <span>Create New Sheet in Drive</span>
+                <span>Create New Sheet for {activeDb.domain}</span>
               </button>
 
               <button
@@ -546,7 +1047,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
             {driveSheets.length > 0 && (
               <div className="space-y-1.5 pt-1">
                 <span className="text-[10px] text-gray-400 flex items-center gap-1">
-                  <FolderOpen className="w-3 h-3 text-amber-400" /> Existing Spreadsheets in your Drive:
+                  <FolderOpen className="w-3 h-3 text-amber-400" /> Click to link spreadsheet to {activeDb.domain}:
                 </span>
                 <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
                   {driveSheets.map(s => (
@@ -561,7 +1062,7 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
                     >
                       <span className="truncate max-w-[200px] font-medium">{s.name}</span>
                       <span className="text-[10px] text-gray-500 font-mono">
-                        {s.id === activeSheetId ? 'Linked' : 'Click to Link'}
+                        {s.id === activeSheetId ? `Linked (${activeDb.domain})` : 'Click to Link'}
                       </span>
                     </button>
                   ))}
@@ -572,16 +1073,36 @@ export const GoogleSheetsConnectBar: React.FC<GoogleSheetsConnectBarProps> = ({
         </div>
       ) : (
         <div className="bg-[#0A0A0B] border border-white/5 rounded-xl p-4 text-xs text-gray-400 flex items-center justify-between flex-wrap gap-3">
-          <span>
-            Sign in with your Google Account to automatically create, link, push, and sync your master pipeline directly with Google Sheets.
-          </span>
-          <button
-            onClick={handleSignIn}
-            disabled={isAuthenticating}
-            className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs transition-colors cursor-pointer shrink-0"
-          >
-            Authenticate with Google
-          </button>
+          <div className="space-y-1">
+            <span>
+              Sign in with your Google Account to push/import directly via the Sheets API for <strong className="text-gray-200">{activeDb.domain}</strong>{activeSheetId ? ` (ID: ${activeSheetId.slice(0, 14)}...)` : ''}.
+            </span>
+            {activeDb.gasUrl && (
+              <p className="text-[11px] text-blue-300">
+                GAS Web App URL configured for {activeDb.domain} — you can push directly without OAuth sign-in.
+              </p>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {activeDb.gasUrl && (
+              <button
+                type="button"
+                onClick={handlePushViaGas}
+                disabled={isSyncing}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Push via GAS</span>
+              </button>
+            )}
+            <button
+              onClick={handleSignIn}
+              disabled={isAuthenticating}
+              className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs transition-colors cursor-pointer"
+            >
+              Authenticate with Google
+            </button>
+          </div>
         </div>
       )}
 

@@ -22,6 +22,8 @@ interface NavbarProps {
   leadsCount: number;
   unreadMessagesCount: number;
   onQuickSimulate: () => void;
+  activeDatabaseDomain?: string;
+  activeSheetTabName?: string;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -29,7 +31,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   setActiveTab,
   leadsCount,
   unreadMessagesCount,
-  onQuickSimulate
+  onQuickSimulate,
+  activeDatabaseDomain = 'jb3ai.com',
+  activeSheetTabName = 'MASTER_PIPELINE'
 }) => {
   return (
     <header className="bg-[#0A0A0B] border-b border-white/5 text-gray-200 sticky top-0 z-40 shadow-2xl backdrop-blur-md">
@@ -49,8 +53,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   Base44 Intake
                 </span>
               </div>
-              <p className="text-xs text-gray-500 flex items-center gap-2 mt-0.5">
-                <span>Master Sheet: <span className="text-gray-300 font-medium">MASTER_PIPELINE</span></span>
+              <p className="text-xs text-gray-500 flex items-center gap-2 mt-0.5 flex-wrap">
+                <span>Master Sheet: <span className="text-gray-300 font-medium">{activeSheetTabName}</span></span>
+                <span>•</span>
+                <span>Active DB: <span className="text-emerald-400 font-mono font-medium">{activeDatabaseDomain}</span></span>
                 <span>•</span>
                 <span>Endpoint: <span className="text-gray-300 font-medium">hi@jb3ai.com</span></span>
               </p>

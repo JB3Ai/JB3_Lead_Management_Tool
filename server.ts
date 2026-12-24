@@ -16,12 +16,24 @@ import {
   INITIAL_SYNC_LOGS, 
   INITIAL_AGENTS 
 } from "./src/data/mockData.js";
+import {
+  DatabaseKey,
+  SheetDatabaseConfig,
+  DEFAULT_SHEET_DATABASES,
+  extractSpreadsheetId,
+  buildSpreadsheetUrl
+} from "./src/lib/sheetDatabases.js";
 
 // In-memory persistent state during server runtime
 let leadsDb: Lead[] = [...INITIAL_LEADS];
 let messagesDb: LeadMessage[] = [...INITIAL_MESSAGES];
 let syncLogsDb: SheetSyncLog[] = [...INITIAL_SYNC_LOGS];
 let agentsDb: AgentConfig[] = [...INITIAL_AGENTS];
+let activeDatabaseId: DatabaseKey = 'jb3ai';
+let databasesConfig: Record<DatabaseKey, SheetDatabaseConfig> = {
+  jb3ai: { ...DEFAULT_SHEET_DATABASES.jb3ai },
+  jonoblackburn: { ...DEFAULT_SHEET_DATABASES.jonoblackburn }
+};
 
 // Initialize Gemini GenAI client lazily or when available
 function getGenAI(): GoogleGenAI | null {
@@ -79,11 +91,18 @@ async function startServer() {
 
   // Healthcheck
   app.get("/api/health", (_req: Request, res: Response) => {
+    const activeDb = databasesConfig[activeDatabaseId];
     res.json({ 
       status: "ok", 
       time: new Date().toISOString(),
       leads_count: leadsDb.length,
-      has_gemini_key: !!process.env.GEMINI_API_KEY
+      has_gemini_key: !!process.env.GEMINI_API_KEY,
+      active_database_id: activeDatabaseId,
+      active_domain: activeDb.domain,
+      active_sheet_id: activeDb.sheetId,
+      active_sheet_name: activeDb.sheetName,
+      active_tab_name: activeDb.tabName,
+      active_gas_url: activeDb.gasUrl
     });
   });
 
@@ -234,6 +253,227 @@ async function startServer() {
   // GET Sync Logs
   app.get("/api/sheet/sync/logs", (_req: Request, res: Response) => {
     res.json({ success: true, logs: syncLogsDb });
+  });
+
+  // GET Dynamic Sheet Database Configuration
+  app.get("/api/sheet/config", (_req: Request, res: Response) => {
+    res.json({
+      success: true,
+      activeDatabaseId,
+      databases: databasesConfig
+    });
+  });
+
+  // POST Dynamic Sheet Database Switch / URL Update
+  app.post("/api/sheet/config", (req: Request, res: Response) => {
+    const {
+      activeDatabaseId: nextActiveId,
+      databaseId,
+      sheetUrl,
+      sheetId,
+      sheetName,
+      tabName,
+      gasUrl,
+      databases: incomingDatabases
+    } = req.body || {};
+
+    if (incomingDatabases && typeof incomingDatabases === 'object') {
+      (['jb3ai', 'jonoblackburn'] as DatabaseKey[]).forEach((key) => {
+        if (incomingDatabases[key]) {
+          databasesConfig[key] = {
+            ...databasesConfig[key],
+            ...incomingDatabases[key],
+            id: key,
+            updatedAt: new Date().toISOString()
+          };
+        }
+      });
+    }
+
+    const targetDbId: DatabaseKey | undefined =
+      databaseId === 'jb3ai' || databaseId === 'jonoblackburn'
+        ? databaseId
+        : nextActiveId === 'jb3ai' || nextActiveId === 'jonoblackburn'
+        ? nextActiveId
+        : undefined;
+
+    let actionType = 'DATABASE_CONFIG_SYNC';
+    let detailMsg = '';
+
+    if (targetDbId && (sheetUrl !== undefined || sheetId !== undefined || sheetName !== undefined || tabName !== undefined || gasUrl !== undefined)) {
+      const current = databasesConfig[targetDbId];
+      let resolvedSheetId = current.sheetId;
+      let resolvedSheetUrl = current.sheetUrl;
+
+      if (typeof sheetUrl === 'string') {
+        const trimmedUrl = sheetUrl.trim();
+        if (!trimmedUrl) {
+          resolvedSheetId = '';
+          resolvedSheetUrl = '';
+        } else {
+          const parsedId = extractSpreadsheetId(trimmedUrl);
+          if (!parsedId) {
+            res.status(400).json({ success: false, error: 'Invalid Google Sheet URL or Spreadsheet ID.' });
+            return;
+          }
+          resolvedSheetId = parsedId;
+          resolvedSheetUrl = trimmedUrl.startsWith('http') ? trimmedUrl : buildSpreadsheetUrl(parsedId);
+        }
+      } else if (typeof sheetId === 'string') {
+        const trimmedId = sheetId.trim();
+        resolvedSheetId = trimmedId;
+        resolvedSheetUrl = trimmedId ? buildSpreadsheetUrl(trimmedId) : '';
+      }
+
+      databasesConfig[targetDbId] = {
+        ...current,
+        sheetId: resolvedSheetId,
+        sheetUrl: resolvedSheetUrl,
+        sheetName: typeof sheetName === 'string' && sheetName.trim() ? sheetName.trim() : current.sheetName,
+        tabName: typeof tabName === 'string' && tabName.trim() ? tabName.trim() : current.tabName,
+        gasUrl: typeof gasUrl === 'string' ? gasUrl.trim() : current.gasUrl,
+        updatedAt: new Date().toISOString()
+      };
+
+      actionType = 'SHEET_URL_UPDATED';
+      detailMsg = `[${databasesConfig[targetDbId].domain}] Updated Sheet endpoint -> ${resolvedSheetId || 'GAS-only'} (${databasesConfig[targetDbId].tabName})`;
+    }
+
+    if (nextActiveId === 'jb3ai' || nextActiveId === 'jonoblackburn') {
+      const changed = activeDatabaseId !== nextActiveId;
+      activeDatabaseId = nextActiveId;
+      if (changed && !detailMsg) {
+        actionType = 'DATABASE_SWITCH';
+        detailMsg = `Switched active Google Sheet engine to ${databasesConfig[activeDatabaseId].domain} (${databasesConfig[activeDatabaseId].sheetId || 'unlinked'})`;
+      }
+    }
+
+    if (detailMsg) {
+      const db = databasesConfig[activeDatabaseId];
+      syncLogsDb.unshift({
+        id: `SYNC-${Date.now().toString().slice(-4)}`,
+        lead_name: `Engine (${db.domain})`,
+        signal_id: db.sheetId ? db.sheetId.slice(0, 14) : 'NO_SHEET_ID',
+        action: actionType,
+        sheet_tab: db.tabName || 'MASTER_PIPELINE',
+        status: 'SUCCESS',
+        timestamp: new Date().toISOString(),
+        response_ms: 12,
+        details: detailMsg
+      });
+    }
+
+    res.json({
+      success: true,
+      activeDatabaseId,
+      databases: databasesConfig
+    });
+  });
+
+  // POST Ping Active Database GAS Web App URL (server-side proxy avoids browser CORS issues)
+  app.post("/api/sheet/gas-ping", async (req: Request, res: Response) => {
+    const dbKey: DatabaseKey =
+      req.body?.databaseId === 'jonoblackburn' || req.body?.databaseId === 'jb3ai'
+        ? req.body.databaseId
+        : activeDatabaseId;
+    const targetUrl = (req.body?.gasUrl || databasesConfig[dbKey]?.gasUrl || '').trim();
+
+    if (!targetUrl) {
+      res.status(400).json({
+        success: false,
+        error: `No Google Apps Script Web App URL configured for ${databasesConfig[dbKey].domain}.`
+      });
+      return;
+    }
+
+    const start = Date.now();
+    try {
+      const response = await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'follow'
+      });
+      const text = await response.text();
+      const latencyMs = Date.now() - start;
+
+      res.json({
+        success: response.ok,
+        status: response.status,
+        latencyMs,
+        domain: databasesConfig[dbKey].domain,
+        preview: text.slice(0, 200)
+      });
+    } catch (err: any) {
+      res.status(502).json({
+        success: false,
+        latencyMs: Date.now() - start,
+        error: err?.message || 'Failed to reach GAS Web App URL'
+      });
+    }
+  });
+
+  // POST Forward Payload to Active Database GAS Web App URL
+  app.post("/api/sheet/gas-push", async (req: Request, res: Response) => {
+    const dbKey: DatabaseKey =
+      req.body?.databaseId === 'jonoblackburn' || req.body?.databaseId === 'jb3ai'
+        ? req.body.databaseId
+        : activeDatabaseId;
+    const db = databasesConfig[dbKey];
+    const targetUrl = (req.body?.gasUrl || db?.gasUrl || '').trim();
+
+    if (!targetUrl) {
+      res.status(400).json({
+        success: false,
+        error: `No Google Apps Script Web App URL configured for ${db.domain}.`
+      });
+      return;
+    }
+
+    const payload = req.body?.payload || {
+      action: 'BATCH_SYNC',
+      domain: db.domain,
+      sheet_id: db.sheetId,
+      tab_name: db.tabName,
+      leads_count: leadsDb.length,
+      leads: leadsDb.slice(0, 50)
+    };
+
+    const start = Date.now();
+    try {
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        redirect: 'follow'
+      });
+      const text = await response.text();
+      const latencyMs = Date.now() - start;
+
+      syncLogsDb.unshift({
+        id: `SYNC-${Date.now().toString().slice(-4)}`,
+        lead_name: `GAS Push (${db.domain})`,
+        signal_id: db.sheetId ? db.sheetId.slice(0, 14) : 'GAS_WEBHOOK',
+        action: 'EXPORT_SYNC',
+        sheet_tab: db.tabName || 'MASTER_PIPELINE',
+        status: response.ok ? 'SUCCESS' : 'ERROR',
+        timestamp: new Date().toISOString(),
+        response_ms: latencyMs,
+        details: `Dispatched live payload to ${db.domain} GAS Web App (HTTP ${response.status})`
+      });
+
+      res.json({
+        success: response.ok,
+        status: response.status,
+        latencyMs,
+        domain: db.domain,
+        responseText: text.slice(0, 500)
+      });
+    } catch (err: any) {
+      res.status(502).json({
+        success: false,
+        latencyMs: Date.now() - start,
+        error: err?.message || 'Failed to push payload to GAS Web App URL'
+      });
+    }
   });
 
   // GET / PUT Agents Config
